@@ -3,11 +3,14 @@ import requests
 import base64
 import io
 import os
+import sys
 import time
 import threading
-from typing import Optional, List, Dict
+from typing import Callable, Optional, List, Dict
 from PIL import Image
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
+
+import silo
 
 app = Flask(__name__)
 
@@ -22,6 +25,25 @@ AUTH_HEADER = {'Authorization': f'MediaBrowser Token="{API_KEY}"'}
 
 print(f"[startup] JELLYFIN_URL: {JELLYFIN_URL}")
 print(f"[startup] LIBRARY_ID: {LIBRARY_ID}")
+print(f"[startup] SILO_URL: {silo.SILO_URL}")
+print(f"[startup] SILO_LIBRARY_ID: {silo.SILO_LIBRARY_ID}")
+
+
+def is_configured(settings: Dict[str, str]) -> bool:
+    """
+    True if all settings of a server are set, False if none are. Exits on a partial setup.
+    """
+    missing = [name for name, value in settings.items() if not value]
+    if missing and len(missing) < len(settings):
+        sys.exit(f"✗ Incomplete configuration, missing: {', '.join(missing)}")
+    return not missing
+
+
+JELLYFIN_ENABLED = is_configured(
+    {"JELLYFIN_URL": JELLYFIN_URL, "API_KEY": API_KEY, "LIBRARY_ID": LIBRARY_ID})
+SILO_ENABLED = is_configured(
+    {"SILO_URL": silo.SILO_URL, "SILO_API_KEY": silo.SILO_API_KEY,
+     "SILO_LIBRARY_ID": silo.SILO_LIBRARY_ID})
 
 
 def get_items_from_library() -> Optional[List[Dict]]:
@@ -183,7 +205,9 @@ def add_badge(poster_data: bytes) -> Optional[bytes]:
         return None
 
 
-def process_library_items_with_badge(items: List[Dict]):
+def process_library_items_with_badge(items: List[Dict], server: str, library_id: str,
+                                     download: Callable[[str], Optional[bytes]],
+                                     upload: Callable[[str, bytes], bool]):
     """
     Process ALL items in library and add cam badge
     """
@@ -200,7 +224,7 @@ def process_library_items_with_badge(items: List[Dict]):
         return
 
     print(
-        f"Processing {len(poster_items)} items with posters in library {LIBRARY_ID}:")
+        f"Processing {len(poster_items)} items with posters in {server} library {library_id}:")
     print("-" * 80)
 
     processed_count = 0
@@ -217,7 +241,7 @@ def process_library_items_with_badge(items: List[Dict]):
         print(f" ID: {item_id}")
 
         # Download current image
-        image_data = download_item_image(item_id)
+        image_data = download(item_id)
         if image_data:
             # Add cam badge in memory
             badge_image_data = add_badge(image_data)
@@ -225,12 +249,11 @@ def process_library_items_with_badge(items: List[Dict]):
                 badge_added_count += 1
                 print(f" ✓ badge added")
 
-                # Upload badge image back to Jellyfin
-                upload_success = upload_image_to_jellyfin(
-                    item_id, badge_image_data)
+                # Upload badge image back to the server
+                upload_success = upload(item_id, badge_image_data)
                 if upload_success:
                     uploaded_count += 1
-                    print(f" ✓ Uploaded to Jellyfin successfully")
+                    print(f" ✓ Uploaded to {server} successfully")
                 else:
                     error_count += 1
             else:
@@ -254,9 +277,9 @@ def process_library_items_with_badge(items: List[Dict]):
 
     # Final statistics
     print("=" * 80)
-    print("LIBRARY PROCESSING COMPLETED!")
+    print(f"{server.upper()} LIBRARY PROCESSING COMPLETED!")
     print("=" * 80)
-    print(f"Library ID: {LIBRARY_ID}")
+    print(f"Library ID: {library_id}")
     print(f"Total items with posters: {len(poster_items)}")
     print(f"Processed: {processed_count}")
     print(f"Badges added: {badge_added_count}")
@@ -265,6 +288,44 @@ def process_library_items_with_badge(items: List[Dict]):
     print(
         f"Success rate: {(uploaded_count / len(poster_items) * 100):.1f}%" if poster_items else "0%")
     print("=" * 80)
+
+
+def process_jellyfin():
+    print("Checking available Jellyfin libraries...")
+    if not get_library_info():
+        print("✗ Target library not found or not accessible.")
+        print("Please check the library ID and API permissions.")
+        return
+
+    items = get_items_from_library()
+    if items:
+        process_library_items_with_badge(
+            items, "Jellyfin", LIBRARY_ID, download_item_image, upload_image_to_jellyfin)
+        print("\n✓ All done! Check your Jellyfin library for updated posters.")
+    else:
+        print("✗ No items could be fetched from the library.")
+        print("Please verify the library ID and API access.")
+
+
+def process_silo():
+    print("Checking available Silo libraries...")
+    if not silo.library_exists():
+        print("✗ Please check SILO_LIBRARY_ID and that the API key belongs to an admin.")
+        return
+
+    profile_id = silo.get_profile_id()
+    if not profile_id:
+        print("✗ No primary profile found on the Silo account of this API key.")
+        return
+
+    items = silo.get_items()
+    if items:
+        process_library_items_with_badge(
+            items, "Silo", silo.SILO_LIBRARY_ID,
+            lambda item_id: silo.download_poster(item_id, profile_id), silo.upload_poster)
+        print("\n✓ All done! Check your Silo library for updated posters.")
+    else:
+        print("✗ No items could be fetched from the Silo library.")
 
 
 def main():
@@ -284,25 +345,10 @@ def main():
         print(f"Countdown {i}")
         time.sleep(1)
 
-    # Get library information and verify target library exists
-    print("Checking available libraries...")
-    library_exists = get_library_info()
-    if not library_exists:
-        print("✗ Target library not found or not accessible.")
-        print("Please check the library ID and API permissions.")
-        return
-
-    print("\nStarting library processing...")
-    print("-" * 70)
-
-    # Fetch and process ALL items from the specific library
-    items = get_items_from_library()
-    if items:
-        process_library_items_with_badge(items)
-        print("\n✓ All done! Check your Jellyfin library for updated posters.")
-    else:
-        print("✗ No items could be fetched from the library.")
-        print("Please verify the library ID and API access.")
+    if JELLYFIN_ENABLED:
+        process_jellyfin()
+    if SILO_ENABLED:
+        process_silo()
 
 
 @app.route('/webhook', methods=['POST'])
@@ -337,6 +383,9 @@ def webhook_endpoint():
 
 
 if __name__ == "__main__":
+    if not JELLYFIN_ENABLED and not SILO_ENABLED:
+        sys.exit("✗ Configure Jellyfin (JELLYFIN_URL, API_KEY, LIBRARY_ID) "
+                 "and/or Silo (SILO_URL, SILO_API_KEY, SILO_LIBRARY_ID).")
 
     port = int(os.environ.get("WEBHOOK_PORT", "5000"))
 
