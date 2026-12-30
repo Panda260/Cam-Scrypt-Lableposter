@@ -9,7 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && pip uninstall -y pip \
     && rm -rf /usr/local/lib/python3*/ensurepip
 
-COPY main.py .
+COPY main.py silo.py ./
 COPY cam.png .
 
 CMD ["python", "-u", "main.py"]
